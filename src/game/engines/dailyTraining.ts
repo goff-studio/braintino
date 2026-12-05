@@ -1,6 +1,7 @@
-import { WEEKDAY_THEMES } from '@/data/dailyPlans';
+import { WEEKDAY_THEMES, type DailyThemeId } from '@/data/dailyPlans';
 import { MINI_GAME_IDS, MINI_GAMES } from '@/data/miniGames';
 import type { MiniGameId } from '@/types/game';
+import type { PersonalPlan } from '@/types/plan';
 import type { PlayerProgress } from '@/types/progress';
 import { daysAgoKey, weekdayFromKey } from '@/utils/date';
 import { rngFromString, shuffle } from '@/utils/random';
@@ -8,6 +9,7 @@ import { rngFromString, shuffle } from '@/utils/random';
 export type DailyPlan = {
   dateKey: string;
   title: string;
+  themeId?: DailyThemeId | 'personal';
   games: MiniGameId[];
 };
 
@@ -15,12 +17,35 @@ function unlockedGames(progress: PlayerProgress): MiniGameId[] {
   return MINI_GAME_IDS.filter((id) => MINI_GAMES[id].unlockLevel <= progress.globalLevel);
 }
 
+/** First daily uses the onboarding mix so Today matches the generated plan. */
+export function shouldUseOnboardingPlan(
+  progress: PlayerProgress,
+  personalPlan?: PersonalPlan | null
+): personalPlan is PersonalPlan {
+  return Boolean(personalPlan && progress.dailyHistory.length === 0);
+}
+
 /**
  * Deterministic plan for a given date: the same day always returns the same
  * plan, tomorrow's differs, and yesterday's exact set is never repeated.
  * Focus Flash appears often because it is the core game.
+ *
+ * Before the first daily completion, a stored personal plan replaces the
+ * weekday mix so onboarding → Today shows the same three exercises.
  */
-export function getTodayDailyPlan(dateKey: string, progress: PlayerProgress): DailyPlan {
+export function getTodayDailyPlan(
+  dateKey: string,
+  progress: PlayerProgress,
+  personalPlan?: PersonalPlan | null
+): DailyPlan {
+  if (shouldUseOnboardingPlan(progress, personalPlan)) {
+    return {
+      dateKey,
+      title: personalPlan.title,
+      themeId: 'personal',
+      games: [...personalPlan.recommendedGames],
+    };
+  }
   const weekday = weekdayFromKey(dateKey);
   const theme = WEEKDAY_THEMES[weekday];
   const unlocked = unlockedGames(progress);
@@ -46,7 +71,7 @@ export function getTodayDailyPlan(dateKey: string, progress: PlayerProgress): Da
     games = [games[0], games[2], games[1]];
   }
 
-  return { dateKey, title: theme.title, games: games.slice(0, 3) };
+  return { dateKey, title: theme.title, themeId: theme.id, games: games.slice(0, 3) };
 }
 
 function getRawPlanGames(dateKey: string, unlocked: MiniGameId[]): MiniGameId[] {

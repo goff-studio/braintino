@@ -1,3 +1,6 @@
+import type { LocalePreference } from '@/i18n/locales';
+import type { PersonalPlan } from '@/types/plan';
+
 export type DifficultyMode = 'relaxed' | 'balanced' | 'challenging';
 
 export type ReminderFrequency = 'daily' | 'everyOtherDay' | 'weekdays';
@@ -34,6 +37,28 @@ export type PlayerSettings = {
    * reminder is first configured.
    */
   reminderAnchor: string | null;
+  /**
+   * First calendar day the app hydrated. Used for the d1_return funnel
+   * (issue #4). Set once; never reset with progress.
+   */
+  firstOpenDate: string | null;
+  /** Whether d1_return has already been logged for this install. */
+  d1ReturnLogged: boolean;
+  /**
+   * Clever-lite personal plan from onboarding (issue #5). Null for installs
+   * that skipped the new questions. Used for Today copy and difficulty seeding.
+   */
+  personalPlan: PersonalPlan | null;
+  /**
+   * AppsFlyer organic vs paid tag (issue #11). Defaults to organic until
+   * conversion data says otherwise. Paid UA is unused today.
+   */
+  trafficSource: 'organic' | 'paid';
+  /**
+   * In-app language. `system` follows the device locale (issue #8).
+   * Profile can override to EN / ES / PT / DE / FR.
+   */
+  localePreference: LocalePreference;
 };
 
 export const defaultSettings: PlayerSettings = {
@@ -50,4 +75,9 @@ export const defaultSettings: PlayerSettings = {
   reminderHour: 9,
   reminderMinute: 0,
   reminderAnchor: null,
+  firstOpenDate: null,
+  d1ReturnLogged: false,
+  personalPlan: null,
+  trafficSource: 'organic',
+  localePreference: 'system',
 };

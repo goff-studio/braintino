@@ -1,5 +1,6 @@
 import { useRouter } from 'expo-router';
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { Pressable, ScrollView, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -7,49 +8,84 @@ import { AppButton } from '@/components/AppButton';
 import { AppCard } from '@/components/AppCard';
 import { AppText } from '@/components/AppText';
 import { BrandMark } from '@/components/BrandMark';
+import { PersonalPlanCard } from '@/components/PersonalPlanCard';
 import { Reveal } from '@/components/Reveal';
 import { ScreenBackground } from '@/components/ScreenBackground';
+import { SelectableRow } from '@/components/SelectableRow';
 import { ToggleRow } from '@/components/ToggleRow';
 import { gradients } from '@/constants/colors';
-import { radius, spacing } from '@/constants/spacing';
+import { radius, spacing, tapTarget } from '@/constants/spacing';
+import { AGE_OPTIONS, GOAL_OPTIONS, WEAK_SPOT_OPTIONS } from '@/data/personalPlan';
+import { generatePersonalPlan } from '@/game/engines/personalPlan';
 import { useTheme } from '@/hooks/useTheme';
+import {
+  ONBOARDING_STEPS,
+  trackOnboardingStepViewed,
+  trackPlanGenerated,
+  type OnboardingNext,
+} from '@/services/analytics/onboardingEvents';
 import { tapHaptic } from '@/services/haptics/haptics';
 import { useGameStore } from '@/store/useGameStore';
-import type { DifficultyMode, ReminderFrequency } from '@/types/settings';
+import { formatClock } from '@/i18n/copy';
+import type { PlanAgeBand, PlanGoal, PlanWeakSpot } from '@/types/plan';
+import type { ReminderFrequency } from '@/types/settings';
 
-const MODES: { id: DifficultyMode; label: string; description: string; icon: keyof typeof Ionicons.glyphMap }[] = [
-  { id: 'relaxed', label: 'Relaxed', description: 'More time per prompt, calmer pace', icon: 'cafe-outline' },
-  { id: 'balanced', label: 'Balanced', description: 'The standard adult baseline', icon: 'speedometer-outline' },
-  { id: 'challenging', label: 'Challenging', description: 'Faster pace, higher demand', icon: 'flash-outline' },
+const REMINDER_FREQUENCIES: ReminderFrequency[] = ['daily', 'everyOtherDay', 'weekdays'];
+
+const REMINDER_TIMES: { id: 'morning' | 'afternoon' | 'evening'; hour: number; minute: number }[] = [
+  { id: 'morning', hour: 9, minute: 0 },
+  { id: 'afternoon', hour: 14, minute: 0 },
+  { id: 'evening', hour: 19, minute: 0 },
 ];
 
-const REMINDER_FREQUENCIES: { id: ReminderFrequency; label: string; description: string }[] = [
-  { id: 'daily', label: 'Daily', description: 'Every day' },
-  { id: 'everyOtherDay', label: 'Alternate', description: 'Every other day' },
-  { id: 'weekdays', label: 'Weekdays', description: 'Mon – Fri' },
-];
-
-const REMINDER_TIMES: { label: string; description: string; hour: number; minute: number }[] = [
-  { label: 'Morning', description: '9:00 AM', hour: 9, minute: 0 },
-  { label: 'Afternoon', description: '2:00 PM', hour: 14, minute: 0 },
-  { label: 'Evening', description: '7:00 PM', hour: 19, minute: 0 },
-];
+const PLAN_STEP = ONBOARDING_STEPS.length - 1;
 
 export default function OnboardingScreen() {
+  const { t } = useTranslation();
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { colors } = useTheme();
   const completeOnboarding = useGameStore((s) => s.completeOnboarding);
   const setPracticeReminder = useGameStore((s) => s.setPracticeReminder);
+  const startDailySession = useGameStore((s) => s.startDailySession);
 
   const [step, setStep] = useState(0);
-  const [mode, setMode] = useState<DifficultyMode>('balanced');
+  const [goal, setGoal] = useState<PlanGoal | null>(null);
+  const [ageBand, setAgeBand] = useState<PlanAgeBand | null>(null);
+  const [weakSpots, setWeakSpots] = useState<PlanWeakSpot[]>([]);
   const [biggerText, setBiggerText] = useState(false);
   const [reduceMotionPref, setReduceMotionPref] = useState(false);
   const [highContrast, setHighContrast] = useState(false);
+  const [showA11y, setShowA11y] = useState(false);
   const [reminderFrequency, setReminderFrequency] = useState<ReminderFrequency>('daily');
   const [reminderTime, setReminderTime] = useState(REMINDER_TIMES[0]);
   const [requestingReminder, setRequestingReminder] = useState(false);
+
+  const plan = useMemo(
+    () =>
+      generatePersonalPlan({
+        goal: goal ?? 'habit',
+        ageBand: ageBand ?? 'prefer_not',
+        weakSpots,
+        timeMinutes: 5,
+      }),
+    [goal, ageBand, weakSpots]
+  );
+
+  useEffect(() => {
+    trackOnboardingStepViewed(ONBOARDING_STEPS[step], step);
+  }, [step]);
+
+  useEffect(() => {
+    if (step !== PLAN_STEP) return;
+    trackPlanGenerated(plan);
+  }, [step, plan]);
+
+  const toggleWeakSpot = (id: PlanWeakSpot) => {
+    setWeakSpots((current) =>
+      current.includes(id) ? current.filter((spot) => spot !== id) : [...current, id]
+    );
+  };
 
   const enableReminder = async () => {
     if (requestingReminder) return;
@@ -61,22 +97,36 @@ export default function OnboardingScreen() {
         frequency: reminderFrequency,
         hour: reminderTime.hour,
         minute: reminderTime.minute,
+        source: 'onboarding',
       });
     } finally {
       setRequestingReminder(false);
     }
-    setStep(3);
+    setStep(PLAN_STEP);
   };
 
-  const finish = (calibrate: boolean) => {
-    completeOnboarding(mode, {
-      biggerText,
-      reducedMotion: reduceMotionPref,
-      highContrast,
-    });
-    // The warm-up staircase seeds the starting level; skipping keeps the
-    // mode baseline and lets the placement-phase adaptation catch up.
-    router.replace(calibrate ? '/calibration' : '/(tabs)');
+  const finish = (next: OnboardingNext) => {
+    // Store logs onboarding_completed (funnel + personalization fields + traffic_source).
+    completeOnboarding(
+      plan.difficultyMode,
+      {
+        biggerText,
+        reducedMotion: reduceMotionPref,
+        highContrast,
+        personalPlan: plan,
+      },
+      next
+    );
+    if (next === 'assessment') {
+      router.replace({ pathname: '/assessment', params: { source: 'onboarding' } });
+      return;
+    }
+    if (next === 'first_session') {
+      startDailySession();
+      router.replace('/daily');
+      return;
+    }
+    router.replace(next === 'calibration' ? '/calibration' : '/(tabs)');
   };
 
   return (
@@ -84,26 +134,49 @@ export default function OnboardingScreen() {
       <ScrollView
         contentContainerStyle={{
           flexGrow: 1,
-          paddingTop: insets.top + spacing.xl,
+          paddingTop: insets.top + spacing.lg,
           paddingHorizontal: spacing.lg,
           paddingBottom: insets.bottom + spacing.xl,
           justifyContent: 'center',
           gap: spacing.lg,
         }}
       >
-        {/* Step dots */}
-        <View style={{ flexDirection: 'row', gap: spacing.xs, justifyContent: 'center' }}>
-          {[0, 1, 2, 3].map((i) => (
-            <View
-              key={i}
-              style={{
-                width: i === step ? 22 : 10,
-                height: 10,
-                borderRadius: 5,
-                backgroundColor: i <= step ? colors.primary : colors.trackFaint,
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
+          {step > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t('common.back')}
+              onPress={() => {
+                tapHaptic();
+                setStep((current) => Math.max(0, current - 1));
               }}
-            />
-          ))}
+              style={{
+                width: tapTarget.min,
+                height: tapTarget.min,
+                borderRadius: tapTarget.min / 2,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Ionicons name="chevron-back" size={24} color={colors.text} />
+            </Pressable>
+          ) : (
+            <View style={{ width: tapTarget.min }} />
+          )}
+          <View style={{ flex: 1, flexDirection: 'row', gap: spacing.xs, justifyContent: 'center' }}>
+            {ONBOARDING_STEPS.map((id, i) => (
+              <View
+                key={id}
+                style={{
+                  width: i === step ? 22 : 8,
+                  height: 8,
+                  borderRadius: 4,
+                  backgroundColor: i <= step ? colors.primary : colors.trackFaint,
+                }}
+              />
+            ))}
+          </View>
+          <View style={{ width: tapTarget.min }} />
         </View>
 
         {step === 0 && (
@@ -120,17 +193,21 @@ export default function OnboardingScreen() {
                 center
                 style={{ letterSpacing: 1.2 }}
               >
-                DAILY COGNITIVE PRACTICE
+                {t('common.brandTag')}
               </AppText>
             </Reveal>
             <Reveal index={1} exit>
               <AppText variant="bodyLarge" color={colors.textSoft} center>
-                Five minutes a day of short, structured exercises for attention, memory, and processing
-                speed — adapted to your level.
+                {t('onboarding.intro')}
               </AppText>
             </Reveal>
             <Reveal index={2} exit>
-              <AppButton title="Get Started" icon="arrow-forward" onPress={() => setStep(1)} />
+              <AppText variant="caption" color={colors.textMuted} center>
+                {t('plan.disclaimer')}
+              </AppText>
+            </Reveal>
+            <Reveal index={3} exit>
+              <AppButton title={t('onboarding.getStarted')} icon="arrow-forward" onPress={() => setStep(1)} />
             </Reveal>
           </View>
         )}
@@ -139,84 +216,34 @@ export default function OnboardingScreen() {
           <View style={{ gap: spacing.lg }}>
             <Reveal index={0} exit>
               <AppText variant="title" center>
-                Set your pace
+                {t('onboarding.goalTitle')}
               </AppText>
             </Reveal>
             <Reveal index={1} exit>
               <AppText variant="body" color={colors.textSoft} center>
-                You can change this anytime in Profile.
+                {t('onboarding.goalBody')}
               </AppText>
             </Reveal>
             <View style={{ gap: spacing.md }}>
-              {MODES.map((m, i) => {
-                const active = mode === m.id;
-                return (
-                  <Reveal key={m.id} index={i + 2} exit>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: active }}
-                    accessibilityLabel={`${m.label}: ${m.description}`}
-                    onPress={() => {
-                      tapHaptic();
-                      setMode(m.id);
-                    }}
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: spacing.md,
-                      borderRadius: radius.card,
-                      borderWidth: 1.5,
-                      borderColor: active ? colors.primary : colors.border,
-                      backgroundColor: active ? colors.chipBlue : colors.card,
-                      padding: spacing.lg,
-                      minHeight: 76,
-                    }}
-                  >
-                    <Ionicons name={m.icon} size={26} color={active ? colors.primary : colors.textSoft} />
-                    <View style={{ flex: 1 }}>
-                      <AppText variant="bodyLarge" weight="bold">
-                        {m.label}
-                      </AppText>
-                      <AppText variant="caption" color={colors.textSoft}>
-                        {m.description}
-                      </AppText>
-                    </View>
-                    {active && <Ionicons name="checkmark-circle" size={26} color={colors.primary} />}
-                  </Pressable>
-                  </Reveal>
-                );
-              })}
+              {GOAL_OPTIONS.map((option, i) => (
+                <Reveal key={option.id} index={i + 2} exit>
+                  <SelectableRow
+                    label={t(`onboarding.goals.${option.id}.label`)}
+                    description={t(`onboarding.goals.${option.id}.description`)}
+                    icon={option.icon}
+                    selected={goal === option.id}
+                    onPress={() => setGoal(option.id)}
+                  />
+                </Reveal>
+              ))}
             </View>
-            <Reveal index={5} exit>
-            <AppCard style={{ gap: spacing.xs }}>
-              <AppText variant="caption" weight="semiBold" color={colors.textMuted} style={{ marginBottom: spacing.xs }}>
-                ACCESSIBILITY
-              </AppText>
-              <ToggleRow
-                label="Bigger text"
-                description="Larger text throughout the app"
-                icon="text-outline"
-                value={biggerText}
-                onValueChange={setBiggerText}
+            <Reveal index={7} exit>
+              <AppButton
+                title={t('common.continue')}
+                icon="arrow-forward"
+                disabled={!goal}
+                onPress={() => setStep(2)}
               />
-              <ToggleRow
-                label="Reduced motion"
-                description="Minimal animations"
-                icon="pause-circle-outline"
-                value={reduceMotionPref}
-                onValueChange={setReduceMotionPref}
-              />
-              <ToggleRow
-                label="High contrast"
-                description="Stronger colors and outlines"
-                icon="contrast-outline"
-                value={highContrast}
-                onValueChange={setHighContrast}
-              />
-            </AppCard>
-            </Reveal>
-            <Reveal index={6} exit>
-              <AppButton title="Continue" icon="arrow-forward" onPress={() => setStep(2)} />
             </Reveal>
           </View>
         )}
@@ -224,46 +251,173 @@ export default function OnboardingScreen() {
         {step === 2 && (
           <View style={{ gap: spacing.lg }}>
             <Reveal index={0} exit>
-            <AppCard style={{ gap: spacing.md, alignItems: 'center', paddingVertical: spacing.xl }}>
+              <AppText variant="title" center>
+                {t('onboarding.ageTitle')}
+              </AppText>
+            </Reveal>
+            <Reveal index={1} exit>
+              <AppText variant="body" color={colors.textSoft} center>
+                {t('onboarding.ageBody')}
+              </AppText>
+            </Reveal>
+            <View style={{ gap: spacing.md }}>
+              {AGE_OPTIONS.map((option, i) => (
+                <Reveal key={option.id} index={i + 2} exit>
+                  <SelectableRow
+                    label={t(`onboarding.ages.${option.id}.label`)}
+                    description={t(`onboarding.ages.${option.id}.description`)}
+                    icon={option.icon}
+                    selected={ageBand === option.id}
+                    onPress={() => setAgeBand(option.id)}
+                  />
+                </Reveal>
+              ))}
+            </View>
+            <Reveal index={7} exit>
+              <AppButton
+                title={t('common.continue')}
+                icon="arrow-forward"
+                disabled={!ageBand}
+                onPress={() => setStep(3)}
+              />
+            </Reveal>
+          </View>
+        )}
+
+        {step === 3 && (
+          <View style={{ gap: spacing.lg }}>
+            <Reveal index={0} exit>
+              <AppText variant="title" center>
+                {t('onboarding.weakTitle')}
+              </AppText>
+            </Reveal>
+            <Reveal index={1} exit>
+              <AppText variant="body" color={colors.textSoft} center>
+                {t('onboarding.weakBody')}
+              </AppText>
+            </Reveal>
+            <View style={{ gap: spacing.md }}>
+              {WEAK_SPOT_OPTIONS.map((option, i) => (
+                <Reveal key={option.id} index={i + 2} exit>
+                  <SelectableRow
+                    label={t(`onboarding.weakSpots.${option.id}.label`)}
+                    description={t(`onboarding.weakSpots.${option.id}.description`)}
+                    icon={option.icon}
+                    selected={weakSpots.includes(option.id)}
+                    accessibilityHint={t('onboarding.weakHint')}
+                    onPress={() => toggleWeakSpot(option.id)}
+                  />
+                </Reveal>
+              ))}
+            </View>
+            <Reveal index={7} exit>
+              <AppButton
+                title={t('common.continue')}
+                icon="arrow-forward"
+                disabled={weakSpots.length === 0}
+                onPress={() => setStep(4)}
+              />
+            </Reveal>
+          </View>
+        )}
+
+        {step === 4 && (
+          <View style={{ gap: spacing.lg }}>
+            <Reveal index={0} exit>
+              <AppCard style={{ gap: spacing.md, alignItems: 'center', paddingVertical: spacing.xl }}>
+                <View
+                  style={{
+                    width: 64,
+                    height: 64,
+                    borderRadius: 22,
+                    backgroundColor: colors.chipBlue,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Ionicons name="time-outline" size={32} color={colors.primary} />
+                </View>
+                <AppText variant="title" center>
+                  {t('onboarding.timeTitle')}
+                </AppText>
+                <AppText variant="body" color={colors.textSoft} center>
+                  {t('onboarding.timeBody')}
+                </AppText>
+              </AppCard>
+            </Reveal>
+            <Reveal index={1} exit>
               <View
                 style={{
-                  width: 64,
-                  height: 64,
-                  borderRadius: 22,
-                  backgroundColor: colors.chipBlue,
+                  flexDirection: 'row',
                   alignItems: 'center',
-                  justifyContent: 'center',
+                  gap: spacing.md,
+                  borderRadius: radius.card,
+                  borderWidth: 1.5,
+                  borderColor: colors.primary,
+                  backgroundColor: colors.chipBlue,
+                  padding: spacing.lg,
+                  minHeight: 76,
                 }}
               >
-                <Ionicons name="alarm-outline" size={32} color={colors.primary} />
+                <Ionicons name="checkmark-circle" size={26} color={colors.primary} />
+                <View style={{ flex: 1 }}>
+                  <AppText variant="bodyLarge" weight="bold">
+                    {t('onboarding.timeSelected')}
+                  </AppText>
+                  <AppText variant="caption" color={colors.textSoft}>
+                    {t('onboarding.timeSelectedBody')}
+                  </AppText>
+                </View>
               </View>
-              <AppText variant="title" center>
-                Make it a routine
-              </AppText>
-              <AppText variant="body" color={colors.textSoft} center>
-                Practice sticks when it&apos;s regular. Want a nudge? Reminders are scheduled right
-                on this device — nothing is sent anywhere.
-              </AppText>
-            </AppCard>
+            </Reveal>
+            <Reveal index={2} exit>
+              <AppButton title={t('onboarding.timeCta')} icon="arrow-forward" onPress={() => setStep(5)} />
+            </Reveal>
+          </View>
+        )}
+
+        {step === 5 && (
+          <View style={{ gap: spacing.lg }}>
+            <Reveal index={0} exit>
+              <AppCard style={{ gap: spacing.md, alignItems: 'center', paddingVertical: spacing.xl }}>
+                <View
+                  style={{
+                    width: 64,
+                    height: 64,
+                    borderRadius: 22,
+                    backgroundColor: colors.chipBlue,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Ionicons name="alarm-outline" size={32} color={colors.primary} />
+                </View>
+                <AppText variant="title" center>
+                  {t('onboarding.reminderTitle')}
+                </AppText>
+                <AppText variant="body" color={colors.textSoft} center>
+                  {t('onboarding.reminderBody')}
+                </AppText>
+              </AppCard>
             </Reveal>
 
             <Reveal index={1} exit>
               <View style={{ gap: spacing.sm }}>
                 <AppText variant="caption" weight="semiBold" color={colors.textMuted}>
-                  HOW OFTEN
+                  {t('onboarding.howOften')}
                 </AppText>
                 <View style={{ flexDirection: 'row', gap: spacing.sm }}>
                   {REMINDER_FREQUENCIES.map((freq) => {
-                    const active = reminderFrequency === freq.id;
+                    const active = reminderFrequency === freq;
                     return (
                       <Pressable
-                        key={freq.id}
+                        key={freq}
                         accessibilityRole="button"
-                        accessibilityLabel={`${freq.label}: ${freq.description}`}
+                        accessibilityLabel={`${t(`profile.frequencies.${freq}.label`)}: ${t(`profile.frequencies.${freq}.description`)}`}
                         accessibilityState={{ selected: active }}
                         onPress={() => {
                           tapHaptic();
-                          setReminderFrequency(freq.id);
+                          setReminderFrequency(freq);
                         }}
                         style={{
                           flex: 1,
@@ -278,10 +432,12 @@ export default function OnboardingScreen() {
                         }}
                       >
                         <AppText variant="body" weight="bold" color={active ? colors.primary : colors.text}>
-                          {freq.label}
+                          {t(`profile.frequencies.${freq}.label`)}
                         </AppText>
                         <AppText variant="caption" color={colors.textSoft} center>
-                          {freq.description}
+                          {freq === 'daily'
+                            ? t('onboarding.recommended')
+                            : t(`profile.frequencies.${freq}.description`)}
                         </AppText>
                       </Pressable>
                     );
@@ -293,16 +449,20 @@ export default function OnboardingScreen() {
             <Reveal index={2} exit>
               <View style={{ gap: spacing.sm }}>
                 <AppText variant="caption" weight="semiBold" color={colors.textMuted}>
-                  WHAT TIME
+                  {t('onboarding.whatTime')}
                 </AppText>
                 <View style={{ flexDirection: 'row', gap: spacing.sm }}>
                   {REMINDER_TIMES.map((time) => {
-                    const active = reminderTime.label === time.label;
+                    const clock = formatClock(time.hour, time.minute);
+                    const active = reminderTime.id === time.id;
                     return (
                       <Pressable
-                        key={time.label}
+                        key={time.id}
                         accessibilityRole="button"
-                        accessibilityLabel={`Remind me in the ${time.label.toLowerCase()} at ${time.description}`}
+                        accessibilityLabel={t('onboarding.remindA11y', {
+                          period: t(`profile.times.${time.id}`),
+                          time: clock,
+                        })}
                         accessibilityState={{ selected: active }}
                         onPress={() => {
                           tapHaptic();
@@ -321,10 +481,10 @@ export default function OnboardingScreen() {
                         }}
                       >
                         <AppText variant="body" weight="bold" color={active ? colors.primary : colors.text}>
-                          {time.label}
+                          {t(`profile.times.${time.id}`)}
                         </AppText>
                         <AppText variant="caption" color={colors.textSoft} center>
-                          {time.description}
+                          {clock}
                         </AppText>
                       </Pressable>
                     );
@@ -335,48 +495,111 @@ export default function OnboardingScreen() {
 
             <Reveal index={3} exit>
               <AppButton
-                title="Remind Me"
+                title={
+                  reminderFrequency === 'daily'
+                    ? t('onboarding.remindDaily', { time: formatClock(reminderTime.hour, reminderTime.minute) })
+                    : reminderFrequency === 'weekdays'
+                      ? t('onboarding.remindWeekdays', { time: formatClock(reminderTime.hour, reminderTime.minute) })
+                      : t('onboarding.remindAlternate', { time: formatClock(reminderTime.hour, reminderTime.minute) })
+                }
                 icon="notifications-outline"
                 disabled={requestingReminder}
                 onPress={enableReminder}
               />
             </Reveal>
             <Reveal index={4} exit>
-              <AppButton title="Maybe later" variant="ghost" onPress={() => setStep(3)} />
+              <AppButton title={t('common.notNow')} variant="ghost" onPress={() => setStep(PLAN_STEP)} />
             </Reveal>
           </View>
         )}
 
-        {step === 3 && (
+        {step === PLAN_STEP && (
           <View style={{ gap: spacing.lg }}>
             <Reveal index={0} exit>
-            <AppCard style={{ gap: spacing.md, alignItems: 'center', paddingVertical: spacing.xl }}>
-              <View
-                style={{
-                  width: 64,
-                  height: 64,
-                  borderRadius: 22,
-                  backgroundColor: colors.chipBlue,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-              >
-                <Ionicons name="flash-outline" size={32} color={colors.primary} />
-              </View>
               <AppText variant="title" center>
-                Find your level
+                {t('onboarding.planTitle')}
               </AppText>
-              <AppText variant="body" color={colors.textSoft} center>
-                A 90-second warm-up of short bursts that get harder while you keep up. Where you
-                settle is where your training starts — so day one is already at your level.
-              </AppText>
-            </AppCard>
             </Reveal>
             <Reveal index={1} exit>
-              <AppButton title="Find My Level" icon="play" onPress={() => finish(true)} />
+              <PersonalPlanCard plan={plan} />
             </Reveal>
             <Reveal index={2} exit>
-              <AppButton title="Skip for now" variant="ghost" onPress={() => finish(false)} />
+              <AppCard style={{ gap: spacing.xs }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: showA11y }}
+                  accessibilityLabel={t('onboarding.a11yOptions')}
+                  onPress={() => {
+                    tapHaptic();
+                    setShowA11y((open) => !open);
+                  }}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    minHeight: tapTarget.min,
+                  }}
+                >
+                  <AppText variant="caption" weight="semiBold" color={colors.textMuted}>
+                    {t('onboarding.a11y')}
+                  </AppText>
+                  <Ionicons
+                    name={showA11y ? 'chevron-up' : 'chevron-down'}
+                    size={20}
+                    color={colors.textMuted}
+                  />
+                </Pressable>
+                {showA11y && (
+                  <>
+                    <ToggleRow
+                      label={t('profile.biggerText')}
+                      description={t('profile.biggerTextBody')}
+                      icon="text-outline"
+                      value={biggerText}
+                      onValueChange={setBiggerText}
+                    />
+                    <ToggleRow
+                      label={t('profile.reducedMotion')}
+                      description={t('profile.reducedMotionBody')}
+                      icon="pause-circle-outline"
+                      value={reduceMotionPref}
+                      onValueChange={setReduceMotionPref}
+                    />
+                    <ToggleRow
+                      label={t('profile.highContrast')}
+                      description={t('profile.highContrastBody')}
+                      icon="contrast-outline"
+                      value={highContrast}
+                      onValueChange={setHighContrast}
+                    />
+                    <AppText variant="caption" color={colors.textMuted}>
+                      {t('onboarding.a11yStay')}
+                    </AppText>
+                  </>
+                )}
+              </AppCard>
+            </Reveal>
+            <Reveal index={3} exit>
+              <AppButton title={t('onboarding.findLevel')} icon="play" onPress={() => finish('calibration')} />
+            </Reveal>
+            <Reveal index={4} exit>
+              <AppButton
+                title={t('onboarding.startToday')}
+                icon="sunny-outline"
+                variant="secondary"
+                onPress={() => finish('first_session')}
+              />
+            </Reveal>
+            <Reveal index={5} exit>
+              <AppButton
+                title={t('onboarding.trySnapshot')}
+                icon="flash-outline"
+                variant="secondary"
+                onPress={() => finish('assessment')}
+              />
+            </Reveal>
+            <Reveal index={6} exit>
+              <AppButton title={t('common.skipForNow')} variant="ghost" onPress={() => finish('today')} />
             </Reveal>
           </View>
         )}

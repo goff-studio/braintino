@@ -4,14 +4,43 @@ import { checkNewBadges, type BadgeDef } from '@/data/badges';
 import { applyXp } from '@/data/levels';
 import { getTodayDailyPlan } from '@/game/engines/dailyTraining';
 import { calculateNextLevel, getStartingLevel } from '@/game/engines/difficulty';
+import { reminderContentFor, shouldLogD1Return } from '@/game/engines/habitLoop';
+import { getWeeklyChallengePlan } from '@/game/engines/weeklyChallenge';
 import {
   advanceSession,
   createDailySession,
   createPracticeSession,
+  createWeeklySession,
   isSessionComplete,
   recordResult,
+  sessionTotals,
 } from '@/game/engines/session';
-import { setAnalyticsConsent, trackEvent } from '@/services/analytics/analytics';
+import {
+  trackAssessmentCompleted,
+  trackAssessmentStarted,
+} from '@/services/analytics/assessmentEvents';
+import {
+  trackFreePlayStarted,
+  trackWeeklyChallengeCompleted,
+  trackWeeklyChallengeStarted,
+  type FreePlaySource,
+} from '@/services/analytics/catalogEvents';
+import {
+  trackFirstSession,
+  trackOnboardingCompleted,
+  type OnboardingExit,
+} from '@/services/analytics/funnelEvents';
+import {
+  trackD1Return,
+  trackDailyCompleted,
+  trackReminderEnabled,
+  type ReminderEnabledSource,
+} from '@/services/analytics/habitEvents';
+import { setAnalyticsConsent, setTrafficSourceProperty, trackEvent } from '@/services/analytics/analytics';
+import {
+  rememberTrafficSource,
+  type TrafficSource,
+} from '@/services/analytics/trafficSource';
 import { AppsFlyerService } from '@/services/attribution/AppsFlyerService';
 import { setSoundEnabled } from '@/services/audio/audio';
 import { PurchaseService } from '@/services/monetization/PurchaseService';
@@ -25,6 +54,7 @@ import {
   type ReminderPermission,
 } from '@/services/notifications/notifications';
 import * as storage from '@/services/storage/storage';
+import type { AssessmentResult, AssessmentSource } from '@/types/assessment';
 import type { MiniGameId, MiniGameResult, SessionState } from '@/types/game';
 import type { MiniGameProgress, PlayerProgress } from '@/types/progress';
 import {
@@ -33,11 +63,17 @@ import {
   type PlayerSettings,
   type ReminderFrequency,
 } from '@/types/settings';
+import { applyAppLocale } from '@/i18n';
 import { daysAgoKey, todayKey, yesterdayKey } from '@/utils/date';
 
 const MAX_RECENT_RESULTS = 15;
 
-type ReminderConfig = { frequency?: ReminderFrequency; hour?: number; minute?: number };
+type ReminderConfig = {
+  frequency?: ReminderFrequency;
+  hour?: number;
+  minute?: number;
+  source?: ReminderEnabledSource;
+};
 
 function initialMiniGameProgress(level: number): MiniGameProgress {
   return { level, bestPracticeScore: 0, bestAccuracy: 0, sessionsPlayed: 0, lastResults: [] };
@@ -54,8 +90,16 @@ type GameStore = {
   lastResult: MiniGameResult | null;
   /** Milestones earned by the most recent result, for the results screen. */
   lastEarnedBadges: BadgeDef[];
+  /** Last completed Focus Snapshot (entertainment only). */
+  lastAssessment: AssessmentResult | null;
+  /** Entry source for the in-progress snapshot (funnel #11). */
+  assessmentSource: AssessmentSource;
 
   hydrate: () => Promise<void>;
+  /** Log d1_return after analytics init (once per install). */
+  maybeTrackD1Return: () => void;
+  /** Persist AppsFlyer organic vs paid and set the Firebase user property. */
+  applyTrafficSource: (source: TrafficSource) => void;
   updateSettings: (partial: Partial<PlayerSettings>) => void;
   /**
    * Turn the practice reminder on/off, optionally setting frequency/time in
@@ -67,16 +111,25 @@ type GameStore = {
   setPracticeReminder: (enabled: boolean, config?: ReminderConfig) => Promise<ReminderPermission>;
   /** Change reminder frequency/time; reschedules if the reminder is on. */
   updateReminderConfig: (config: ReminderConfig) => void;
-  completeOnboarding: (mode: DifficultyMode, prefs: Partial<PlayerSettings>) => void;
+  completeOnboarding: (
+    mode: DifficultyMode,
+    prefs: Partial<PlayerSettings>,
+    next?: OnboardingExit
+  ) => void;
   /**
    * Seed the starting level from the onboarding warm-up staircase: the
    * calibrated exercise starts at the placement, every other exercise
    * inherits it via getStartingLevel on first play.
    */
   completeCalibration: (placement: number, blocksPlayed: number) => void;
+  /** Begin a Focus Snapshot. Logs assessment_started; does not start a practice session. */
+  startAssessment: (source: AssessmentSource) => void;
+  /** Persist a finished snapshot and log assessment_completed. */
+  completeAssessment: (result: AssessmentResult) => void;
 
   startDailySession: () => SessionState;
-  startPracticeSession: (gameId: MiniGameId) => SessionState;
+  startPracticeSession: (gameId: MiniGameId, source?: FreePlaySource) => SessionState;
+  startWeeklySession: () => SessionState;
   /** Score a finished mini-game, update progress, and advance the session. */
   completeGame: (result: MiniGameResult, minutesPlayed: number) => void;
   advanceToNextGame: () => void;
@@ -95,31 +148,77 @@ export const useGameStore = create<GameStore>((set, get) => ({
   session: null,
   lastResult: null,
   lastEarnedBadges: [],
+  lastAssessment: null,
+  assessmentSource: 'deeplink',
 
   hydrate: async () => {
     // Settings first: the v1→v2 progress migration maps old levels onto the
     // new scale using the player's difficulty mode.
     const settings = await storage.loadSettings();
     const progress = await storage.loadProgress(settings.difficultyMode);
+    const lastAssessment = await storage.loadLastAssessment();
     // Cached entitlement verdict first (sync ad gating at boot); the change
     // listener keeps the store current once RevenueCat configures.
     const adFree = await PurchaseService.loadCachedAdFree();
     PurchaseService.subscribe((value) => set({ adFree: value }));
     setSoundEnabled(settings.soundEnabled);
     setHapticsEnabled(settings.hapticsEnabled);
-    set({ progress, settings, adFree, hydrated: true });
+
+    const today = todayKey();
+    const nextSettings = settings.firstOpenDate
+      ? settings
+      : {
+          ...settings,
+          firstOpenDate: today,
+          // Existing installs already past onboarding are not a D1 cohort.
+          d1ReturnLogged: settings.onboardingDone,
+        };
+    if (nextSettings !== settings) {
+      storage.saveSettings(nextSettings);
+    }
+    rememberTrafficSource(nextSettings.trafficSource);
+    applyAppLocale(nextSettings.localePreference);
+
+    set({ progress, settings: nextSettings, adFree, lastAssessment, hydrated: true });
     // Reconcile the local reminder schedule with settings: refreshes the
     // rolling every-other-day window and catches a permission revoked in
-    // system Settings since last launch.
-    if (settings.reminderEnabled) {
+    // system Settings since last launch. Copy is streak / next-session aware.
+    if (nextSettings.reminderEnabled) {
       syncReminder(
-        settings.reminderFrequency,
-        settings.reminderHour,
-        settings.reminderMinute,
-        settings.reminderAnchor ?? todayKey()
+        nextSettings.reminderFrequency,
+        nextSettings.reminderHour,
+        nextSettings.reminderMinute,
+        nextSettings.reminderAnchor ?? today,
+        reminderContentFor(progress, today, nextSettings.personalPlan)
       ).then((active) => {
         if (!active) get().updateSettings({ reminderEnabled: false });
       });
+    }
+  },
+
+  /** Fire d1_return once analytics is up — hydrate only stamps firstOpenDate. */
+  maybeTrackD1Return: () => {
+    const { settings, progress } = get();
+    const today = todayKey();
+    const d1 = shouldLogD1Return({
+      firstOpenDate: settings.firstOpenDate,
+      d1ReturnLogged: settings.d1ReturnLogged,
+      today,
+    });
+    if (!d1.log) return;
+    trackD1Return({
+      daysSinceFirstOpen: d1.daysSinceFirstOpen,
+      streak: progress.streak,
+      completedDailyYesterday: progress.lastDailyCompletedDate === yesterdayKey(),
+    });
+    get().updateSettings({ d1ReturnLogged: true });
+  },
+
+  applyTrafficSource: (source) => {
+    rememberTrafficSource(source);
+    void setTrafficSourceProperty(source);
+    if (get().settings.trafficSource !== source) {
+      get().updateSettings({ trafficSource: source });
     }
   },
 
@@ -132,6 +231,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
     if (settings.analyticsEnabled !== prev.analyticsEnabled) {
       setAnalyticsConsent(settings.analyticsEnabled);
       AppsFlyerService.applyConsent(settings.analyticsEnabled);
+    }
+    if (settings.localePreference !== prev.localePreference) {
+      applyAppLocale(settings.localePreference);
     }
     set({ settings });
     storage.saveSettings(settings);
@@ -150,13 +252,24 @@ export const useGameStore = create<GameStore>((set, get) => ({
     const hour = config?.hour ?? s.reminderHour;
     const minute = config?.minute ?? s.reminderMinute;
     const anchor = nextAnchorKey(hour, minute);
-    await scheduleReminder(frequency, hour, minute, anchor);
+    await scheduleReminder(
+      frequency,
+      hour,
+      minute,
+      anchor,
+      reminderContentFor(get().progress, todayKey(), get().settings.personalPlan)
+    );
     get().updateSettings({
       reminderEnabled: true,
       reminderFrequency: frequency,
       reminderHour: hour,
       reminderMinute: minute,
       reminderAnchor: anchor,
+    });
+    trackReminderEnabled({
+      source: config?.source ?? 'profile',
+      frequency,
+      hour,
     });
     return 'granted';
   },
@@ -174,15 +287,29 @@ export const useGameStore = create<GameStore>((set, get) => ({
       reminderAnchor: anchor,
     });
     if (s.reminderEnabled) {
-      scheduleReminder(frequency, hour, minute, anchor).catch(() => {});
+      scheduleReminder(
+        frequency,
+        hour,
+        minute,
+        anchor,
+        reminderContentFor(get().progress, todayKey(), get().settings.personalPlan)
+      ).catch(() => {});
     }
   },
 
-  completeOnboarding: (mode, prefs) => {
+  completeOnboarding: (mode, prefs, next = 'home') => {
     get().updateSettings({
       ...prefs,
       difficultyMode: mode,
       onboardingDone: true,
+    });
+    const plan = prefs.personalPlan ?? get().settings.personalPlan;
+    trackOnboardingCompleted({
+      mode,
+      next,
+      reminderEnabled: get().settings.reminderEnabled,
+      goal: plan?.goal,
+      ageBand: plan?.ageBand,
     });
   },
 
@@ -210,17 +337,48 @@ export const useGameStore = create<GameStore>((set, get) => ({
     });
   },
 
+  startAssessment: (source) => {
+    set({ assessmentSource: source });
+    trackAssessmentStarted(source, gameConfig.assessment.id);
+  },
+
+  completeAssessment: (result) => {
+    set({ lastAssessment: result, assessmentSource: result.source });
+    storage.saveLastAssessment(result);
+    trackAssessmentCompleted(result);
+  },
+
   startDailySession: () => {
     const today = todayKey();
-    const plan = getTodayDailyPlan(today, get().progress);
+    const { progress, settings } = get();
+    const plan = getTodayDailyPlan(today, progress, settings.personalPlan);
     const session = createDailySession(plan.games, today);
     set({ session, lastResult: null });
     return session;
   },
 
-  startPracticeSession: (gameId) => {
+  startPracticeSession: (gameId, source = 'practice') => {
     const session = createPracticeSession(gameId, todayKey());
     set({ session, lastResult: null });
+    trackFreePlayStarted({ gameId, source });
+    return session;
+  },
+
+  startWeeklySession: () => {
+    const state = get();
+    const today = todayKey();
+    const plan = getWeeklyChallengePlan(state.progress, {
+      onboardingDone: state.settings.onboardingDone,
+      lastDailyCompletedDate: state.progress.lastDailyCompletedDate,
+      globalLevel: state.progress.globalLevel,
+    });
+    const session = createWeeklySession(plan.games, plan.weekKey, plan.twist, today);
+    set({ session, lastResult: null });
+    trackWeeklyChallengeStarted({
+      weekKey: plan.weekKey,
+      title: plan.title,
+      twist: plan.twist,
+    });
     return session;
   },
 
@@ -292,11 +450,49 @@ export const useGameStore = create<GameStore>((set, get) => ({
         mode: session.mode,
         total_sessions: progress.totalSessions,
       });
+      if (progress.totalSessions === 1) {
+        trackFirstSession({ mode: session.mode });
+      }
       if (session.mode === 'daily' && progress.lastDailyCompletedDate !== today) {
         progress.streak =
           progress.lastDailyCompletedDate === yesterdayKey() ? progress.streak + 1 : 1;
         progress.lastDailyCompletedDate = today;
         progress.dailyHistory = [...progress.dailyHistory, today].slice(-60);
+        const plan = getTodayDailyPlan(today, progress, state.settings.personalPlan);
+        trackDailyCompleted({
+          streak: progress.streak,
+          totalSessions: progress.totalSessions,
+          planTitle: plan.title,
+        });
+        if (state.settings.reminderEnabled) {
+          scheduleReminder(
+            state.settings.reminderFrequency,
+            state.settings.reminderHour,
+            state.settings.reminderMinute,
+            state.settings.reminderAnchor ?? today,
+            reminderContentFor(progress, today, state.settings.personalPlan)
+          ).catch(() => {});
+        }
+      }
+      if (
+        session.mode === 'weekly' &&
+        session.weekKey &&
+        progress.lastWeeklyChallengeWeek !== session.weekKey
+      ) {
+        progress.lastWeeklyChallengeWeek = session.weekKey;
+        const totals = sessionTotals(session);
+        const weeklyPlan = getWeeklyChallengePlan(progress, {
+          onboardingDone: state.settings.onboardingDone,
+          lastDailyCompletedDate: progress.lastDailyCompletedDate,
+          globalLevel: progress.globalLevel,
+        });
+        trackWeeklyChallengeCompleted({
+          weekKey: session.weekKey,
+          title: weeklyPlan.title,
+          twist: session.twist ?? weeklyPlan.twist,
+          avgAccuracy: totals.avgAccuracy,
+          totalSessions: progress.totalSessions,
+        });
       }
     }
 
@@ -330,11 +526,14 @@ export const useGameStore = create<GameStore>((set, get) => ({
 
   resetAllProgress: async () => {
     await storage.resetProgress();
+    await storage.clearLastAssessment();
     set({
       progress: storage.createDefaultProgress(),
       session: null,
       lastResult: null,
       lastEarnedBadges: [],
+      lastAssessment: null,
+      assessmentSource: 'deeplink',
     });
   },
 }));

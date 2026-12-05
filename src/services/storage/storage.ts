@@ -1,7 +1,11 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { gameConfig } from '@/constants/gameConfig';
+import { backfillShareStreakBadges } from '@/data/badges';
+import type { AssessmentResult } from '@/types/assessment';
 import type { MiniGameResult } from '@/types/game';
 import type { PlayerProgress } from '@/types/progress';
+import { parsePersonalPlan } from '@/game/engines/personalPlan';
+import { parseLocalePreference } from '@/i18n/locales';
 import { defaultSettings, type DifficultyMode, type PlayerSettings } from '@/types/settings';
 import { todayKey } from '@/utils/date';
 import { clamp } from '@/utils/math';
@@ -9,6 +13,7 @@ import { clamp } from '@/utils/math';
 const KEYS = {
   progress: 'braintino.progress.v2',
   settings: 'braintino.settings.v2',
+  assessment: 'braintino.assessment.v1',
 } as const;
 
 /** Pre-redesign keys. Kept on disk for rollback; read once for migration. */
@@ -67,6 +72,7 @@ function migrateSettingsV1toV2(v1: Record<string, unknown>): PlayerSettings {
     onboardingDone: v1.onboardingDone === true,
     analyticsEnabled: v1.analyticsEnabled !== false,
     difficultyMode,
+    personalPlan: null,
   };
 }
 
@@ -115,6 +121,7 @@ function migrateProgressV1toV2(
   if (next.totalSessions >= 100) next.earnedBadges.sessions_100 = next.lastPlayedDate ?? today;
   if (next.streak >= 3) next.earnedBadges.streak_3 = today;
   if (next.streak >= 7) next.earnedBadges.streak_7 = today;
+  if (next.streak >= 14) next.earnedBadges.streak_14 = today;
   if (next.streak >= 30) next.earnedBadges.streak_30 = today;
 
   return next;
@@ -123,7 +130,15 @@ function migrateProgressV1toV2(
 export async function loadSettings(): Promise<PlayerSettings> {
   const v2 = await readJson(KEYS.settings);
   if (v2 && typeof v2.difficultyMode === 'string') {
-    return { ...defaultSettings, ...v2 } as PlayerSettings;
+    const { personalPlan: rawPlan, ...rest } = v2;
+    return {
+      ...defaultSettings,
+      ...rest,
+      personalPlan: parsePersonalPlan(rawPlan),
+      localePreference: parseLocalePreference(
+        (rest as { localePreference?: unknown }).localePreference
+      ),
+    } as PlayerSettings;
   }
   const v1 = await readJson(LEGACY_KEYS.settings);
   if (v1) {
@@ -137,7 +152,13 @@ export async function loadSettings(): Promise<PlayerSettings> {
 export async function loadProgress(mode: DifficultyMode): Promise<PlayerProgress> {
   const v2 = await readJson(KEYS.progress);
   if (v2 && (v2 as { schemaVersion?: number }).schemaVersion === 2) {
-    return { ...createDefaultProgress(), ...(v2 as Partial<PlayerProgress>) };
+    const merged = { ...createDefaultProgress(), ...(v2 as Partial<PlayerProgress>) };
+    merged.earnedBadges = backfillShareStreakBadges(
+      merged.earnedBadges,
+      merged.streak,
+      todayKey()
+    );
+    return merged;
   }
 
   const v1 = await readJson(LEGACY_KEYS.progress);
@@ -160,6 +181,34 @@ export async function saveSettings(settings: PlayerSettings): Promise<void> {
 export async function resetProgress(): Promise<void> {
   try {
     await AsyncStorage.multiRemove([KEYS.progress, LEGACY_KEYS.progress]);
+  } catch {
+    // ignore
+  }
+}
+
+function isAssessmentResult(value: Record<string, unknown>): value is AssessmentResult {
+  return (
+    value.id === 'focus_snapshot' &&
+    typeof value.score === 'number' &&
+    typeof value.focus === 'number' &&
+    typeof value.speed === 'number' &&
+    typeof value.consistency === 'number'
+  );
+}
+
+export async function loadLastAssessment(): Promise<AssessmentResult | null> {
+  const raw = await readJson(KEYS.assessment);
+  if (!raw || !isAssessmentResult(raw)) return null;
+  return raw;
+}
+
+export async function saveLastAssessment(result: AssessmentResult): Promise<void> {
+  return saveJson(KEYS.assessment, result);
+}
+
+export async function clearLastAssessment(): Promise<void> {
+  try {
+    await AsyncStorage.removeItem(KEYS.assessment);
   } catch {
     // ignore
   }
